@@ -1,0 +1,5 @@
+,effectif,LIMIT_BAL,AGE,PAY_0,PAY_2,BILL_AMT1,PAY_AMT1,proba
+Vrais positifs,571,122644.48,36.3,1.24,0.95,56028.49,2507.9,0.53
+Faux négatifs (défauts ratés),424,153962.26,36.36,-0.08,-0.22,46284.18,5759.57,0.07
+Faux positifs (fausses alertes),860,142360.47,35.51,0.2,0.1,54248.35,3664.65,0.42
+Vrais négatifs,2640,189984.85,35.55,-0.37,-0.45,50035.03,7148.93,0.06

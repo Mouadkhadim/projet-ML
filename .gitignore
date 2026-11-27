@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+tests/mock_credit.csv
+*.aux
+*.log
+*.bbl
+*.bcf
+*.blg
+*.run.xml
+*.toc
+*.out

@@ -1,0 +1,966 @@
+\documentclass{rapportECC}
+\title{Rapport ECC - Projet ML} %Titre du fichier
+\usepackage{biblatex} %Imports biblatex package
+\addbibresource{bibtex.bib} %Import the bibliography file
+\usepackage{appendix} % Package pour gérer les annexes
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{multirow}
+\graphicspath{{figures/}}
+\begin{document}
+
+%----------- Informations du rapport ---------
+
+\titre{Génération de données tabulaires synthétiques par modèles de diffusion pour le traitement du déséquilibre des classes : application au scoring de crédit} %Titre du fichier .pdf
+
+\sujet{Projet de Machine Learning} %Nom du sujet
+
+% Pas d'encadrant : si la classe rapportECC exige cette commande,
+% décommenter la ligne suivante.
+% \Encadrants{}
+
+\eleves{CHATIT \textsc{Aymane} \\
+        ELGHARBAOUI \textsc{Fatima Zahra} \\
+        KHADIM \textsc{Mouad} \\
+        OUZEROUAL \textsc{Youssef}
+        } %Nom des élèves
+
+%----------- Initialisation -------------------
+
+\fairemarges %Afficher les marges
+\fairepagedegarde %Créer la page de garde
+\tabledematieres %Créer la table de matières
+
+%------------ Corps du rapport ----------------
+
+\section{Introduction}
+
+\subsection{Contexte}
+
+Le \textbf{scoring de crédit} consiste à estimer, pour chaque client, le risque qu'il ne
+rembourse pas ses échéances. C'est une tâche de classification binaire :
+à partir du profil d'un client et de son historique de paiement, on prédit s'il sera en
+\emph{défaut} (classe positive, $y=1$) ou non ($y=0$).
+
+Dans la pratique, les défauts sont rares : quelques pour cent des clients d'un
+portefeuille sain. Cette \textbf{rareté de la classe d'intérêt} pose deux problèmes :
+\begin{itemize}
+    \item un modèle peut atteindre une très bonne exactitude en prédisant toujours
+          « pas de défaut », sans aucune utilité métier ;
+    \item avec peu d'exemples de défauts, le modèle dispose de peu d'information pour
+          apprendre à les reconnaître.
+\end{itemize}
+
+Une famille de solutions consiste à \textbf{rééquilibrer} les données d'entraînement en
+ajoutant des exemples de la classe minoritaire. La méthode classique, SMOTE
+\cite{chawla2002smote}, crée de nouveaux points par interpolation linéaire entre des défauts
+voisins. Depuis 2020, les \textbf{modèles de diffusion} \cite{ho2020ddpm}, qui ont
+révolutionné la génération d'images, ont été adaptés aux données tabulaires : TabDDPM
+\cite{kotelnikov2023tabddpm} en est la référence.
+
+\subsection{Problématique}
+
+\begin{center}
+\fbox{\parbox{0.9\linewidth}{\centering
+\textit{Lorsque les défauts de paiement sont rares dans les données d'entraînement,
+l'ajout de défauts synthétiques générés par un modèle de diffusion améliore-t-il un modèle
+de scoring de crédit, et fait-il mieux que les méthodes de rééquilibrage classiques ?}}}
+\end{center}
+
+\subsection{Objectifs}
+
+\begin{enumerate}
+    \item Présenter les fondements théoriques des méthodes utilisées : déséquilibre des
+          classes, SMOTE, modèles de diffusion, TabDDPM, modèles de classification,
+          métriques et interprétabilité.
+    \item Construire un protocole expérimental rigoureux, sans fuite de données, qui fait
+          varier le niveau de déséquilibre de façon contrôlée.
+    \item Comparer six stratégies de rééquilibrage sur quatre modèles, dont une baseline.
+    \item Évaluer la \emph{qualité} des données synthétiques (fidélité, signal de classe,
+          mémorisation), indépendamment de leur effet sur le modèle.
+    \item Interpréter les modèles (SHAP, analyse des erreurs) et déployer une démonstration
+          (application Streamlit).
+\end{enumerate}
+
+%=====================================================================
+\section{Fondements théoriques}
+%=====================================================================
+
+\subsection{Le problème du déséquilibre des classes}
+
+Soit un jeu de données $\mathcal{D} = \{(x_i, y_i)\}_{i=1}^n$ avec $x_i \in \mathbb{R}^d$ et
+$y_i \in \{0,1\}$. On note $\pi = \mathbb{P}(y=1)$ la proportion de positifs. On parle de
+déséquilibre lorsque $\pi \ll 0{,}5$.
+
+Un classifieur probabiliste estime $\hat{p}(x) \approx \mathbb{P}(y=1 \mid x)$, puis décide
+$\hat{y} = \mathbb{1}[\hat{p}(x) \geq \tau]$ pour un seuil $\tau$. Le déséquilibre a deux effets
+distincts, qu'il est important de séparer :
+\begin{itemize}
+    \item \textbf{Un effet de seuil.} Si $\pi$ est petit, $\hat{p}(x)$ est petit pour presque
+          tous les clients, et le seuil par défaut $\tau = 0{,}5$ ne détecte presque aucun
+          défaut. Ce problème se règle en choisissant $\tau$ correctement, sans toucher aux
+          données.
+    \item \textbf{Un effet d'information.} Avec peu de positifs, le modèle estime mal la
+          frontière entre les classes, en particulier dans les zones peu représentées.
+          C'est cet effet que l'ajout de données synthétiques cherche à corriger.
+\end{itemize}
+
+Les méthodes de rééquilibrage agissent sur les deux effets à la fois, ce qui rend leur
+évaluation délicate : un gain apparent peut ne venir que du déplacement du seuil. Pour isoler
+l'effet d'information, notre protocole choisit le seuil sur un jeu de validation pour
+\emph{toutes} les méthodes, y compris sans rééquilibrage (section~\ref{sec:protocole}).
+
+\subsection{Méthodes de rééquilibrage classiques}
+
+\paragraph{Pondération des classes.}
+On modifie la fonction de perte pour que chaque erreur sur un défaut coûte plus cher :
+\[
+\mathcal{L}(\theta) = \sum_{i=1}^n w_{y_i}\, \ell\big(y_i, \hat{p}_\theta(x_i)\big),
+\qquad w_1 = \frac{n_0}{n_1}, \quad w_0 = 1,
+\]
+où $n_0$ et $n_1$ sont les effectifs des deux classes. Aucune donnée n'est ajoutée.
+
+\paragraph{Sur-échantillonnage aléatoire.}
+On duplique au hasard des défauts réels jusqu'à obtenir $n_1 = n_0$. Cela équivaut à une
+pondération aléatoire, avec un risque de sur-apprentissage sur les exemples dupliqués.
+
+\paragraph{SMOTE.}
+SMOTE (\emph{Synthetic Minority Over-sampling Technique}) \cite{chawla2002smote} crée de
+nouveaux défauts par interpolation. Pour un défaut $x_i$, on choisit au hasard l'un de ses
+$k$ plus proches voisins parmi les défauts, $x_j$, et on crée :
+\[
+x_{\text{new}} = x_i + \lambda\,(x_j - x_i), \qquad \lambda \sim \mathcal{U}(0,1).
+\]
+Le nouveau point se trouve donc sur le segment $[x_i, x_j]$. La variante \textbf{SMOTE-NC}
+(\emph{Nominal and Continuous}), que nous utilisons, traite à part les variables
+catégorielles : elles prennent la modalité la plus fréquente parmi les voisins.
+
+SMOTE a deux limites structurelles :
+\begin{itemize}
+    \item les points générés restent dans l'enveloppe convexe locale des défauts existants :
+          SMOTE ne peut pas créer de profils réellement nouveaux ;
+    \item l'interpolation produit des valeurs qui n'existent pas dans les données :
+          par exemple un statut de paiement de 0,37 mois de retard alors que cette variable
+          est entière.
+\end{itemize}
+
+\subsection{Modèles de diffusion}
+
+\subsubsection{Principe général}
+
+Un modèle de diffusion \cite{ho2020ddpm} apprend à générer des données en inversant un
+processus de bruitage progressif. Il comporte deux processus.
+
+\paragraph{Processus direct (bruitage).}
+Partant d'une donnée réelle $x_0$, on ajoute du bruit gaussien en $T$ étapes :
+\[
+q(x_t \mid x_{t-1}) = \mathcal{N}\!\left(x_t;\ \sqrt{1-\beta_t}\,x_{t-1},\ \beta_t I\right),
+\qquad t = 1,\dots,T,
+\]
+où $(\beta_t)_{t}$ est un \emph{planning de variance} croissant. En notant
+$\alpha_t = 1-\beta_t$ et $\bar{\alpha}_t = \prod_{s=1}^t \alpha_s$, on obtient directement :
+\[
+q(x_t \mid x_0) = \mathcal{N}\!\left(x_t;\ \sqrt{\bar{\alpha}_t}\,x_0,\ (1-\bar{\alpha}_t) I\right),
+\qquad\text{soit}\qquad
+x_t = \sqrt{\bar{\alpha}_t}\,x_0 + \sqrt{1-\bar{\alpha}_t}\,\varepsilon,
+\quad \varepsilon \sim \mathcal{N}(0,I).
+\]
+Pour $T$ grand, $\bar{\alpha}_T \approx 0$ : $x_T$ est un bruit gaussien pur, qui ne contient
+plus aucune information sur $x_0$. Nous utilisons le planning \emph{cosinus}
+\cite{nichol2021improved} :
+\[
+\bar{\alpha}_t = \frac{f(t)}{f(0)}, \qquad
+f(t) = \cos^2\!\left(\frac{t/T + s}{1+s}\cdot\frac{\pi}{2}\right), \qquad s = 0{,}008.
+\]
+
+\paragraph{Processus inverse (débruitage).}
+On apprend un réseau de neurones qui inverse chaque étape :
+\[
+p_\theta(x_{t-1} \mid x_t) = \mathcal{N}\!\left(x_{t-1};\ \mu_\theta(x_t, t),\ \sigma_t^2 I\right).
+\]
+Plutôt que de prédire directement $\mu_\theta$, le réseau $\varepsilon_\theta(x_t, t)$ prédit le
+bruit $\varepsilon$ qui a été ajouté. On en déduit :
+\[
+\mu_\theta(x_t,t) = \frac{1}{\sqrt{\alpha_t}}
+\left(x_t - \frac{\beta_t}{\sqrt{1-\bar{\alpha}_t}}\,\varepsilon_\theta(x_t,t)\right).
+\]
+
+\paragraph{Fonction de perte.}
+Ho et al. \cite{ho2020ddpm} montrent que la maximisation de la vraisemblance (via une borne
+variationnelle) se simplifie en une simple erreur quadratique sur le bruit :
+\[
+\mathcal{L}_{\text{simple}}(\theta) =
+\mathbb{E}_{x_0,\ \varepsilon,\ t \sim \mathcal{U}\{1..T\}}
+\left[\ \big\| \varepsilon - \varepsilon_\theta\big(\sqrt{\bar{\alpha}_t}\,x_0 + \sqrt{1-\bar{\alpha}_t}\,\varepsilon,\ t\big) \big\|^2\ \right].
+\]
+L'entraînement est donc simple : on tire une donnée, un instant $t$ et un bruit, on bruite la
+donnée, et le réseau apprend à retrouver le bruit.
+
+\paragraph{Génération.}
+On part de $x_T \sim \mathcal{N}(0,I)$, puis on applique $T$ fois le débruitage appris :
+\[
+x_{t-1} = \mu_\theta(x_t,t) + \sigma_t z, \qquad z \sim \mathcal{N}(0,I).
+\]
+Le résultat $x_0$ est une donnée nouvelle, qui suit (approximativement) la distribution
+d'apprentissage.
+
+\subsubsection{Diffusion multinomiale pour les variables catégorielles}
+
+Le bruit gaussien n'a pas de sens pour une variable catégorielle (sexe, niveau d'études).
+Hoogeboom et al. \cite{hoogeboom2021argmax} proposent une diffusion sur les modalités. Une
+variable à $K$ modalités est codée en one-hot $x_0 \in \{0,1\}^K$, et le bruitage consiste à
+remplacer progressivement la modalité par une modalité tirée uniformément :
+\[
+q(x_t \mid x_{t-1}) = \mathrm{Cat}\!\left(x_t;\ (1-\beta_t)\,x_{t-1} + \frac{\beta_t}{K}\right).
+\]
+Pour $t=T$, la modalité est uniformément aléatoire. Le réseau apprend la distribution inverse
+$p_\theta(x_{t-1}\mid x_t)$, et la perte est une divergence de Kullback-Leibler entre la
+vraie loi a posteriori $q(x_{t-1}\mid x_t, x_0)$ et la loi prédite.
+
+\subsection{TabDDPM}
+
+TabDDPM \cite{kotelnikov2023tabddpm} combine les deux diffusions pour traiter une ligne de
+tableau $x = (x_{\text{num}}, x_{\text{cat}})$ :
+\begin{itemize}
+    \item les variables numériques sont transformées par une \textbf{transformation
+          quantile} vers une loi normale, puis diffusées par le processus gaussien ;
+    \item chaque variable catégorielle est diffusée par son propre processus multinomial ;
+    \item un unique réseau, un perceptron multicouche (MLP), prend en entrée la ligne
+          bruitée complète, l'instant $t$ et, en option, la classe $y$. Il prédit à la fois
+          le bruit gaussien et les lois catégorielles.
+\end{itemize}
+La perte totale est la somme des deux pertes :
+\[
+\mathcal{L}_{\text{TabDDPM}} = \mathcal{L}_{\text{simple}}
++ \frac{1}{C}\sum_{c=1}^{C} \mathcal{L}_{\text{KL}}^{(c)},
+\]
+où $C$ est le nombre de variables catégorielles. Le conditionnement sur $y$ se fait en
+ajoutant un plongement (\emph{embedding}) de la classe à celui de l'instant $t$. On peut
+alors demander au modèle de générer uniquement des lignes de la classe $y=1$.
+
+Les auteurs montrent que TabDDPM produit des données synthétiques plus utiles que les
+méthodes à base de GAN et de VAE sur 15 jeux de données, dont celui que nous utilisons.
+
+\subsection{Modèles de classification}
+
+\paragraph{Baseline naïve.} Le classifieur \emph{Dummy} prédit pour tous les clients la
+proportion de défauts du train. Il donne le niveau de performance à dépasser.
+
+\paragraph{Régression logistique.} Baseline linéaire simple :
+\[
+\hat{p}(x) = \sigma(w^\top x + b) = \frac{1}{1+e^{-(w^\top x + b)}},
+\]
+dont les paramètres minimisent l'entropie croisée
+$-\sum_i \big[y_i \log \hat{p}(x_i) + (1-y_i)\log(1-\hat{p}(x_i))\big]$.
+
+\paragraph{Gradient boosting : XGBoost et LightGBM.} Ces modèles construisent une somme
+d'arbres de décision $F(x) = \sum_{k=1}^K f_k(x)$, ajoutés un par un. Chaque nouvel arbre
+corrige les erreurs des précédents. XGBoost \cite{chen2016xgboost} minimise un objectif
+régularisé
+\[
+\text{Obj} = \sum_{i=1}^n \ell\big(y_i, F(x_i)\big) + \sum_{k=1}^K \Omega(f_k),
+\qquad \Omega(f) = \gamma T + \tfrac{1}{2}\lambda \|w\|^2,
+\]
+avec une approximation de Taylor d'ordre 2 de la perte à chaque itération ($T$ : nombre de
+feuilles, $w$ : poids des feuilles). LightGBM \cite{ke2017lightgbm} repose sur le même
+principe, avec une croissance des arbres feuille par feuille et des histogrammes qui
+accélèrent l'entraînement. Ces modèles sont l'état de l'art sur les données tabulaires.
+
+\subsection{Métriques d'évaluation}
+
+Avec $TP, FP, FN, TN$ les effectifs de la matrice de confusion :
+\[
+\text{Précision} = \frac{TP}{TP+FP}, \qquad
+\text{Rappel} = \frac{TP}{TP+FN}, \qquad
+F_1 = 2\,\frac{\text{Précision}\times\text{Rappel}}{\text{Précision}+\text{Rappel}}.
+\]
+En scoring de crédit, le \textbf{rappel} est la part des défauts réellement détectés, et la
+\textbf{précision} la part des alertes justifiées.
+
+\paragraph{PR-AUC (métrique principale).} L'aire sous la courbe précision-rappel,
+calculée par la précision moyenne
+$\text{AP} = \sum_k (R_k - R_{k-1})\,P_k$, résume la performance sur tous les seuils. Un
+classifieur aléatoire obtient une PR-AUC égale à la proportion de positifs $\pi$, ce qui la
+rend sensible au déséquilibre. C'est la métrique recommandée quand la classe positive est
+rare \cite{saito2015precision}.
+
+\paragraph{ROC-AUC.} L'aire sous la courbe ROC est la probabilité qu'un défaut tiré au hasard
+reçoive un score plus élevé qu'un non-défaut. Elle vaut 0,5 pour un modèle aléatoire, quel
+que soit $\pi$, ce qui la rend optimiste en cas de fort déséquilibre.
+
+\paragraph{Score de Brier.} $\text{BS} = \frac{1}{n}\sum_i (\hat{p}_i - y_i)^2$ mesure la
+qualité des probabilités (calibration et discrimination).
+
+\subsection{Interprétabilité : SHAP}
+
+Les valeurs SHAP \cite{lundberg2017shap} attribuent à chaque variable $j$ sa contribution
+$\phi_j(x)$ à la prédiction d'un client $x$, à partir des valeurs de Shapley de la théorie
+des jeux coopératifs :
+\[
+\phi_j(x) = \sum_{S \subseteq \{1..d\}\setminus\{j\}}
+\frac{|S|!\,(d-|S|-1)!}{d!}
+\Big[ v(S \cup \{j\}) - v(S) \Big],
+\]
+où $v(S)$ est la prédiction moyenne lorsque seules les variables de $S$ sont connues. La
+prédiction se décompose alors exactement :
+\[
+\hat{f}(x) = \phi_0 + \sum_{j=1}^d \phi_j(x),
+\]
+avec $\phi_0$ la prédiction moyenne. Pour les modèles à base d'arbres, l'algorithme
+\emph{TreeSHAP} calcule ces valeurs exactement en temps polynomial. L'importance globale
+d'une variable est la moyenne de $|\phi_j(x)|$ sur les clients.
+
+%=====================================================================
+\section{Données et analyse exploratoire}
+%=====================================================================
+
+\subsection{Source des données}
+
+Nous utilisons le jeu de données ouvert \textbf{Default of Credit Card Clients}
+\cite{uci350, yeh2009comparisons}, publié sur le UCI Machine Learning Repository sous
+licence CC BY 4.0. Il décrit 30\,000 clients d'une banque taïwanaise en 2005, avec une cible
+binaire : défaut de paiement le mois suivant (\texttt{default payment next month}).
+Ce jeu de données fait partie du banc d'essai de l'article TabDDPM
+\cite{kotelnikov2023tabddpm}, ce qui permet de reprendre la configuration publiée par les
+auteurs.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Variable} & \textbf{Type} & \textbf{Description} \\
+\midrule
+\texttt{LIMIT\_BAL} & numérique & plafond de crédit (dollars taïwanais) \\
+\texttt{SEX}, \texttt{EDUCATION}, \texttt{MARRIAGE} & catégorielle & profil socio-démographique \\
+\texttt{AGE} & numérique & âge en années \\
+\texttt{PAY\_0}, \texttt{PAY\_2}, \dots, \texttt{PAY\_6} & ordinale & statut de paiement des 6 derniers mois \\
+\texttt{BILL\_AMT1} à \texttt{BILL\_AMT6} & numérique & montant facturé des 6 derniers mois \\
+\texttt{PAY\_AMT1} à \texttt{PAY\_AMT6} & numérique & montant remboursé des 6 derniers mois \\
+\bottomrule
+\end{tabular}
+\caption{Variables du jeu de données (23 variables explicatives).}
+\end{table}
+
+Les statuts \texttt{PAY\_x} valent $-2$ (pas de consommation), $-1$ (payé en totalité),
+$0$ (utilisation du crédit renouvelable) ou $k \in \{1,\dots,8\}$ ($k$ mois de retard).
+
+\subsection{Prétraitement}
+
+Le nettoyage appliqué est \textbf{déterministe} : il n'apprend aucune statistique sur les
+données, et peut donc être fait avant le découpage sans risque de fuite.
+\begin{itemize}
+    \item \texttt{EDUCATION} : les codes 0, 5 et 6, non documentés, sont regroupés dans la
+          modalité 4 (« autres ») ;
+    \item \texttt{MARRIAGE} : le code 0, non documenté, est regroupé dans la modalité 3
+          (« autres ») ;
+    \item suppression de l'identifiant client et de 35 lignes en double.
+\end{itemize}
+Il reste \textbf{29\,965 clients}, dont \textbf{22,1\,\%} en défaut, sans valeur manquante.
+
+Les transformations qui apprennent des paramètres (standardisation des variables numériques,
+encodage one-hot des variables catégorielles) sont ajustées \emph{uniquement} sur le jeu
+d'entraînement, dans un \texttt{Pipeline} scikit-learn.
+
+\subsection{Analyse exploratoire}
+
+L'analyse exploratoire est menée sur le seul jeu d'entraînement (20\,975 clients), pour ne
+pas tirer de conclusions des données de test.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{02_taux_defaut_cat.png}
+\caption{Taux de défaut par modalité des variables catégorielles et du statut de paiement
+le plus récent \texttt{PAY\_0}.}
+\label{fig:taux_cat}
+\end{figure}
+
+Les principales observations sont les suivantes :
+\begin{itemize}
+    \item \textbf{L'historique de paiement domine.} Le statut le plus récent \texttt{PAY\_0}
+          est la variable la plus corrélée à la cible ($|r| = 0{,}33$), suivie des statuts
+          plus anciens (\texttt{PAY\_2} : 0,27 ; \texttt{PAY\_3} : 0,24). Le taux de défaut
+          passe de 13\,\% pour un client sans retard (\texttt{PAY\_0} $= 0$) à 34\,\% pour un
+          mois de retard et à 70\,\% à partir de deux mois de retard
+          (figure~\ref{fig:taux_cat}).
+    \item \textbf{Le profil socio-démographique a un effet faible.} Le taux de défaut
+          varie de 21\,\% (femmes) à 24\,\% (hommes), et de 19\,\% (master ou doctorat) à
+          25\,\% (lycée).
+    \item \textbf{Les clients en défaut ont des plafonds plus bas} et remboursent des
+          montants plus faibles (figure~\ref{fig:distrib}).
+    \item \textbf{Les variables de montant sont très asymétriques} (quelques clients ont des
+          montants très élevés) et les montants facturés des 6 mois sont fortement corrélés
+          entre eux (figure~\ref{fig:corr} en annexe).
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{03_distributions.png}
+\caption{Distribution de quatre variables numériques selon la classe (densités normalisées).}
+\label{fig:distrib}
+\end{figure}
+
+%=====================================================================
+\section{Méthodologie}
+\label{sec:protocole}
+%=====================================================================
+
+\subsection{Protocole expérimental et prévention des fuites}
+
+Le déséquilibre naturel du jeu de données (22\,\%) est modéré. Pour étudier le comportement
+des méthodes lorsque les défauts deviennent rares, nous \textbf{simulons un déséquilibre
+contrôlé} : la classe « défaut » du jeu d'entraînement est sous-échantillonnée pour atteindre
+10\,\%, 5\,\% puis 2\,\% de défauts. Cette démarche permet de faire varier le seul niveau de
+déséquilibre en gardant tout le reste identique (mêmes variables, mêmes clients non
+défaillants), ce que ne permettrait pas une comparaison entre jeux de données différents.
+
+Le protocole est le suivant (figure~\ref{fig:protocole}) :
+\begin{enumerate}
+    \item \textbf{Découpage} stratifié en train / validation / test (70\,/\,15\,/\,15\,\%),
+          \emph{avant tout prétraitement appris} ;
+    \item \textbf{Déséquilibre simulé} sur le train uniquement. La validation et le test
+          gardent la distribution réelle (22\,\%) : on évalue toujours dans les conditions
+          réelles ;
+    \item \textbf{Rééquilibrage} du train uniquement, jusqu'à 50\,/\,50 ;
+    \item \textbf{Prétraitement} (standardisation, one-hot) appris sur le train rééquilibré ;
+    \item \textbf{Choix du seuil} de décision sur la validation, en maximisant le $F_1$ ;
+    \item \textbf{Évaluation} sur le test, jamais utilisé auparavant ;
+    \item \textbf{Répétition} sur 3 graines aléatoires (42, 43, 44), qui changent le découpage,
+          le sous-échantillonnage et la génération. On rapporte la moyenne et l'écart-type.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\fbox{\parbox{0.92\linewidth}{\small
+\textbf{Données nettoyées} (29\,965 clients)
+$\;\longrightarrow\;$ \textbf{Split stratifié} : train 20\,975 \;|\; validation 4\,495 \;|\; test 4\,495\\[0.4em]
+\textbf{Train} $\;\longrightarrow\;$ déséquilibre simulé (22, 10, 5, 2\,\%)
+$\;\longrightarrow\;$ rééquilibrage (6 méthodes)
+$\;\longrightarrow\;$ prétraitement appris
+$\;\longrightarrow\;$ modèle\\[0.4em]
+\textbf{Validation} $\;\longrightarrow\;$ choix du seuil $\tau$
+\qquad
+\textbf{Test} $\;\longrightarrow\;$ métriques finales
+}}
+\caption{Protocole expérimental. Seul le train est modifié ; validation et test gardent la
+distribution réelle.}
+\label{fig:protocole}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Taux de défaut du train} & \textbf{Défauts} & \textbf{Non-défauts} & \textbf{Défauts à générer (50/50)} \\
+\midrule
+22\,\% (naturel) & 4\,641 & 16\,334 & 11\,693 \\
+10\,\% & 1\,815 & 16\,334 & 14\,519 \\
+5\,\% & 860 & 16\,334 & 15\,474 \\
+2\,\% & 333 & 16\,334 & 16\,001 \\
+\bottomrule
+\end{tabular}
+\caption{Composition du jeu d'entraînement pour chaque niveau de déséquilibre (graine 42).}
+\label{tab:niveaux}
+\end{table}
+
+\subsection{Méthodes comparées}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Méthode} & \textbf{Principe} \\
+\midrule
+Aucune & entraînement sur le train déséquilibré \\
+Pondération & poids $n_0/n_1$ sur les défauts dans la perte \\
+Sur-échantillonnage aléatoire & duplication de défauts réels \\
+SMOTE-NC & interpolation entre défauts voisins \\
+TabDDPM conditionnel & diffusion entraînée sur tout le train, conditionnée sur $y$ \\
+TabDDPM « défauts seuls » & diffusion entraînée uniquement sur les défauts \\
+\bottomrule
+\end{tabular}
+\caption{Les six stratégies de rééquilibrage.}
+\end{table}
+
+Chaque méthode est combinée à quatre modèles : Dummy (baseline naïve), régression logistique
+(baseline linéaire), LightGBM et XGBoost (400 arbres, taux d'apprentissage 0,05).
+L'expérience complète compte $3 \times 4 \times (1 + 6 \times 3) = 228$ entraînements.
+
+\subsection{Mise en œuvre de TabDDPM}
+
+Nous utilisons le code original des auteurs (dépôt \texttt{yandex-research/tab-ddpm},
+licence MIT) pour le cœur du modèle. Nous avons écrit une surcouche qui gère la
+transformation des données, l'entraînement et la génération. La configuration reprend celle
+publiée par les auteurs pour ce jeu de données (MLP à deux couches cachées de 256 et 1\,024
+neurones, $T = 1\,000$ étapes, planning cosinus). Le nombre d'itérations est réduit pour un
+entraînement sur processeur : 5\,000 (variante conditionnelle) et 3\,000 (variante
+« défauts seuls ») contre 30\,000 sur GPU dans l'article. Une génération complète prend
+environ 4 à 5 minutes.
+
+Trois choix de mise en œuvre méritent d'être justifiés.
+
+\paragraph{1. Écrêtage de $\hat{x}_0$ pendant la génération.}
+Le code original accepte un argument d'écrêtage (\texttt{clip\_denoised}) mais ne l'applique
+pas. Nos premiers essais ont montré que, sans lui, la génération diverge : 96\,\% des valeurs
+numériques générées étaient aux bornes du domaine. L'explication est numérique : à
+$t$ proche de $T$, $1/\sqrt{\bar{\alpha}_t}$ atteint environ $2 \times 10^4$, et la moindre
+erreur du réseau sur $\varepsilon$ produit une estimation $\hat{x}_0$ aberrante, qui se
+propage. Comme les variables numériques transformées sont bornées (environ $\pm 5{,}2$ après
+la transformation quantile), nous bornons $\hat{x}_0$ à $[-5{,}3;\ 5{,}3]$ à chaque étape.
+C'est l'équivalent tabulaire de l'écrêtage à $[-1, 1]$ utilisé pour les images.
+
+\paragraph{2. Statuts de paiement traités comme catégoriels.}
+L'article traite les \texttt{PAY\_x} comme des variables numériques. Or elles ne prennent que
+11 valeurs, très concentrées sur $-1$, $0$ et $2$ : la transformation quantile les
+déforme. Sur un premier essai (graine 42, taux naturel), la distance de Kolmogorov-Smirnov
+entre les défauts synthétiques et réels pour \texttt{PAY\_0}, la variable la plus
+prédictive, valait 0,156. En les modélisant par la diffusion multinomiale, elle descend à
+0,060. Nous retenons ce second choix.
+
+\paragraph{3. Variante « défauts seuls ».}
+Les premiers résultats ont révélé que la variante conditionnelle (celle de l'article)
+génère, lorsque les défauts sont rares, des lignes qui ressemblent à des non-défauts
+(section~\ref{sec:qualite}). Nous avons donc ajouté une seconde variante, entraînée
+uniquement sur les défauts du train, qui n'a pas à distinguer les classes.
+
+\subsection{Évaluation de la qualité des données synthétiques}
+
+Indépendamment de leur effet sur le classifieur, nous mesurons la qualité des défauts générés
+par SMOTE-NC et par les deux variantes de TabDDPM. La référence est l'ensemble des défauts
+\emph{réels} de la validation, qu'aucun générateur n'a vus.
+\begin{itemize}
+    \item \textbf{Fidélité marginale :} statistique de Kolmogorov-Smirnov moyenne sur les
+          variables numériques, distance en variation totale (TVD) moyenne sur les variables
+          catégorielles. 0 signifie des distributions identiques.
+    \item \textbf{Fidélité des dépendances :} écart absolu moyen entre les matrices de
+          corrélation réelle et synthétique.
+    \item \textbf{AUC de détection :} un LightGBM essaie de distinguer réel et synthétique
+          (validation croisée à 5 plis). 0,5 signifie indiscernable.
+    \item \textbf{Score oracle :} score moyen donné aux défauts synthétiques par un LightGBM
+          entraîné sur tout le train réel. Un bon défaut synthétique doit recevoir un score
+          proche de celui des vrais défauts (0,391) et éloigné de celui des non-défauts
+          (0,163).
+    \item \textbf{Mémorisation :} DCR (\emph{distance to closest record}), distance de chaque
+          ligne synthétique au défaut d'entraînement le plus proche, rapportée à la même
+          distance calculée pour les défauts réels de validation. Un ratio très inférieur à 1
+          signale une recopie des données d'entraînement.
+\end{itemize}
+
+%=====================================================================
+\section{Résultats}
+%=====================================================================
+
+\subsection{Performance des modèles}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{4}{c}{\textbf{Taux de défaut du train}} \\
+\cmidrule(lr){2-5}
+\textbf{Méthode} & \textbf{2\,\%} & \textbf{5\,\%} & \textbf{10\,\%} & \textbf{22\,\%} \\
+\midrule
+Aucune & \textbf{0,475} {\scriptsize$\pm$0,015} & \textbf{0,519} {\scriptsize$\pm$0,015} & 0,530 {\scriptsize$\pm$0,012} & \textbf{0,553} {\scriptsize$\pm$0,006} \\
+Pondération & 0,462 {\scriptsize$\pm$0,012} & 0,516 {\scriptsize$\pm$0,016} & \textbf{0,535} {\scriptsize$\pm$0,010} & 0,552 {\scriptsize$\pm$0,009} \\
+Sur-éch. aléatoire & 0,442 {\scriptsize$\pm$0,017} & 0,501 {\scriptsize$\pm$0,018} & 0,530 {\scriptsize$\pm$0,024} & 0,552 {\scriptsize$\pm$0,006} \\
+SMOTE-NC & 0,343 {\scriptsize$\pm$0,013} & 0,392 {\scriptsize$\pm$0,008} & 0,442 {\scriptsize$\pm$0,010} & 0,510 {\scriptsize$\pm$0,004} \\
+TabDDPM conditionnel & 0,281 {\scriptsize$\pm$0,028} & 0,373 {\scriptsize$\pm$0,035} & 0,467 {\scriptsize$\pm$0,009} & 0,519 {\scriptsize$\pm$0,004} \\
+TabDDPM défauts seuls & 0,398 {\scriptsize$\pm$0,006} & 0,443 {\scriptsize$\pm$0,005} & 0,469 {\scriptsize$\pm$0,005} & 0,509 {\scriptsize$\pm$0,008} \\
+\midrule
+\textit{Dummy (référence)} & \multicolumn{4}{c}{\textit{0,221}} \\
+\bottomrule
+\end{tabular}
+\caption{PR-AUC sur le test, modèle LightGBM (moyenne $\pm$ écart-type sur 3 graines).}
+\label{tab:prauc_lgbm}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{10_pr_auc_vs_desequilibre.png}
+\caption{PR-AUC sur le test en fonction du taux de défaut du train, pour chaque modèle et
+chaque méthode (barres : écart-type sur 3 graines).}
+\label{fig:prauc}
+\end{figure}
+
+Les résultats (tableau~\ref{tab:prauc_lgbm}, figure~\ref{fig:prauc}, résultats complets en
+annexe) font apparaître quatre constats.
+
+\paragraph{1. Tous les modèles battent nettement la baseline.} La PR-AUC de LightGBM
+(0,553) est 2,5 fois celle du classifieur naïf (0,221). Au taux naturel, les modèles de
+boosting dépassent la régression logistique (0,553 contre 0,506) : la relation entre les
+variables et le défaut n'est pas linéaire.
+
+\paragraph{2. Le déséquilibre dégrade la performance, surtout pour les modèles complexes.}
+Pour LightGBM sans rééquilibrage, la PR-AUC passe de 0,553 (22\,\%) à 0,475 (2\,\%). La
+régression logistique est presque insensible au déséquilibre (0,506 à 0,497) : avec peu de
+paramètres, 333 défauts suffisent pour l'estimer. À 2\,\% de défauts, elle devient même le
+meilleur modèle.
+
+\paragraph{3. Aucune méthode de rééquilibrage ne fait mieux que l'absence de
+rééquilibrage.} À chaque niveau et pour chaque modèle, la meilleure méthode est « aucune »
+ou la pondération, avec des écarts inférieurs à un écart-type entre les deux. Ce résultat
+s'explique par notre protocole : le seuil étant choisi sur la validation, l'effet de seuil
+du déséquilibre est déjà corrigé. Il ne reste aux méthodes de rééquilibrage que l'effet
+d'information, et elles n'en apportent pas. Ce constat rejoint la littérature récente, qui
+montre que corriger le déséquilibre peut nuire aux modèles de prédiction de risque
+\cite{vandengoorbergh2022harm}.
+
+\paragraph{4. Parmi les méthodes génératives, TabDDPM fait mieux que SMOTE.}
+\begin{itemize}
+    \item La variante \textbf{« défauts seuls »} bat SMOTE-NC à tous les niveaux de
+          déséquilibre inférieurs ou égaux à 10\,\%, avec un écart qui grandit quand les
+          défauts se raréfient : $+5{,}5$ points de PR-AUC à 2\,\% (0,398 contre 0,343),
+          $+5{,}1$ points à 5\,\%. Elle est aussi la plus stable (écart-type $\leq 0{,}008$).
+    \item La variante \textbf{conditionnelle} de l'article bat SMOTE-NC à 10\,\% et 22\,\%,
+          mais s'effondre à 2\,\% (0,281). La section suivante explique pourquoi.
+\end{itemize}
+
+\paragraph{Effet sur le compromis précision-rappel.} Les données synthétiques augmentent
+le rappel au prix de la précision. À 2\,\% de défauts, avec LightGBM, TabDDPM conditionnel
+détecte 69\,\% des défauts (contre 51\,\% sans rééquilibrage), mais seulement 26\,\% de ses
+alertes sont justifiées (contre 44\,\%). Ce compromis est rarement intéressant : il revient
+à déplacer le seuil de décision, ce que l'on peut faire sans données synthétiques.
+
+\subsection{Qualité des données synthétiques}
+\label{sec:qualite}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llcccccc}
+\toprule
+\textbf{Taux} & \textbf{Méthode} & \textbf{KS} $\downarrow$ & \textbf{TVD} $\downarrow$ & \textbf{Corr.} $\downarrow$ & \textbf{Détection} $\downarrow$ & \textbf{Oracle} & \textbf{DCR} \\
+\midrule
+\multirow{3}{*}{22\,\%}
+ & SMOTE-NC        & 0,111 & 0,042 & \textbf{0,035} & 0,885 & 0,362 & 0,87 \\
+ & TabDDPM cond.   & \textbf{0,047} & \textbf{0,008} & 0,045 & \textbf{0,812} & 0,372 & 1,07 \\
+ & TabDDPM défauts & 0,080 & 0,013 & 0,049 & 0,912 & 0,425 & 1,18 \\
+\midrule
+\multirow{3}{*}{5\,\%}
+ & SMOTE-NC        & 0,120 & 0,075 & \textbf{0,044} & 0,926 & 0,350 & 0,80 \\
+ & TabDDPM cond.   & 0,103 & \textbf{0,024} & 0,053 & \textbf{0,835} & 0,246 & 1,08 \\
+ & TabDDPM défauts & \textbf{0,075} & 0,027 & 0,076 & 0,898 & 0,420 & 0,95 \\
+\midrule
+\multirow{3}{*}{2\,\%}
+ & SMOTE-NC        & 0,143 & 0,111 & \textbf{0,056} & 0,963 & 0,330 & 0,81 \\
+ & TabDDPM cond.   & 0,129 & 0,038 & 0,057 & \textbf{0,836} & 0,200 & 1,07 \\
+ & TabDDPM défauts & \textbf{0,083} & \textbf{0,025} & 0,093 & 0,941 & 0,414 & 0,85 \\
+\bottomrule
+\end{tabular}
+\caption{Qualité des défauts synthétiques (graine 42), comparés aux défauts réels de la
+validation. Score oracle de référence : 0,391 pour les vrais défauts, 0,163 pour les vrais
+non-défauts. Les résultats à 10\,\% sont en annexe.}
+\label{tab:qualite}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{20_synth_distributions.png}
+\caption{Distributions de six variables pour les défauts réels (validation) et les défauts
+synthétiques, au taux naturel.}
+\label{fig:synth_distrib}
+\end{figure}
+
+\paragraph{TabDDPM reproduit mieux les distributions que SMOTE.} Au taux naturel, l'écart
+KS de TabDDPM conditionnel est 2,4 fois plus faible que celui de SMOTE-NC (0,047 contre
+0,111), et l'écart sur les variables catégorielles 5 fois plus faible (0,008 contre 0,042).
+La figure~\ref{fig:synth_distrib} montre que SMOTE-NC produit des valeurs non entières pour
+\texttt{PAY\_0} et lisse les distributions, alors que TabDDPM respecte leur forme. Les deux
+générateurs sont cependant encore détectables par un classifieur (AUC de détection de 0,81
+à 0,96) : aucun ne produit de données indiscernables des vraies.
+
+\paragraph{La variante conditionnelle perd le signal de classe quand les défauts sont
+rares.} C'est le résultat le plus instructif de l'étude. À 2\,\% de défauts, les
+« défauts » générés par TabDDPM conditionnel reçoivent un score oracle de 0,200, proche de
+celui des vrais non-défauts (0,163) et loin de celui des vrais défauts (0,391). Leurs
+distributions marginales restent pourtant correctes (détection 0,836, la meilleure valeur).
+Le modèle génère donc des clients réalistes, mais \emph{du mauvais type}. L'explication :
+entraîné sur 16\,334 non-défauts et 333 défauts, le réseau apprend surtout la distribution
+majoritaire, et le conditionnement sur $y$, vu dans 2\,\% des cas seulement, n'a qu'un effet
+faible. Ajouter ces lignes revient à ajouter du \textbf{bruit d'étiquette} (des non-défauts
+étiquetés « défaut »), ce qui explique l'effondrement de la PR-AUC (0,281).
+
+\paragraph{La variante « défauts seuls » corrige ce problème.} Son score oracle reste stable
+autour de 0,41--0,42 quel que soit le niveau de déséquilibre. Il est même légèrement
+supérieur à celui des vrais défauts (0,391) : le modèle génère des défauts « typiques »,
+un peu caricaturaux, ce que confirme son AUC de détection plus élevée. Ce manque de
+diversité explique qu'elle reste en dessous de l'absence de rééquilibrage.
+
+\paragraph{Pas de recopie des données d'entraînement.} Aucun générateur ne produit de copie
+exacte (moins de 0,1\,\% des lignes) et tous les ratios DCR sont proches de 1 (0,77 à 1,18).
+SMOTE-NC a les ratios les plus faibles (0,77 à 0,87), ce qui est attendu puisqu'il crée des
+points entre des défauts existants. Les données TabDDPM ne divulguent donc pas les clients
+d'entraînement, un point important pour des données bancaires.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{21_synth_pca.png}
+\caption{Projection sur les deux premières composantes principales des défauts réels
+(validation) et des défauts synthétiques, au taux naturel.}
+\label{fig:pca}
+\end{figure}
+
+\subsection{Interprétabilité}
+
+Nous comparons, avec SHAP, deux modèles LightGBM entraînés au taux de 5\,\% (graine 42) :
+l'un sur le train réel seul, l'autre sur le train complété par TabDDPM « défauts seuls ».
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.48\linewidth]{30_shap_beeswarm_none.png}
+\hfill
+\includegraphics[width=0.48\linewidth]{30_shap_beeswarm_tabddpm.png}
+\caption{Valeurs SHAP sur le test. À gauche : train réel. À droite : train + TabDDPM.
+Chaque point est un client ; la couleur indique la valeur de la variable.}
+\label{fig:shap_beeswarm}
+\end{figure}
+
+\paragraph{Modèle entraîné sur données réelles.} La variable la plus importante est
+\texttt{PAY\_0} : un retard de paiement récent augmente fortement le risque, ce qui est
+cohérent avec l'analyse exploratoire et avec l'intuition métier. Viennent ensuite, avec des
+importances environ deux fois plus faibles, des montants remboursés et facturés et le
+plafond de crédit.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{31_shap_importance_comparaison.png}
+\caption{Importance moyenne des variables ($|\text{SHAP}|$ moyen) avec et sans données
+synthétiques.}
+\label{fig:shap_comp}
+\end{figure}
+
+\paragraph{Les données synthétiques modifient ce que le modèle apprend.} Avec TabDDPM, les
+variables les plus importantes deviennent \texttt{BILL\_AMT6} et \texttt{PAY\_AMT6}, les
+montants les plus anciens, devant \texttt{PAY\_0} (figure~\ref{fig:shap_comp}).
+L'importance de \texttt{BILL\_AMT6} est multipliée par environ 3 et celle de
+\texttt{PAY\_AMT6} par environ 4, alors que celle de \texttt{PAY\_0} n'augmente que
+légèrement. La corrélation de Spearman entre les classements d'importance des deux modèles
+n'est que de 0,56. Les montants d'il y a six mois n'ayant pas de raison métier d'être plus
+prédictifs que le retard le plus récent, cela suggère que le modèle a appris en partie à reconnaître des \emph{artefacts} des données
+synthétiques sur ces variables, plutôt que les vrais signaux de défaut. L'analyse SHAP
+permet ainsi de détecter un problème invisible dans les seules métriques de performance.
+(Les valeurs absolues des deux modèles ne sont pas directement comparables : le second est
+entraîné sur des classes équilibrées, ce qui augmente l'amplitude des log-odds.)
+
+\subsection{Analyse des erreurs}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Groupe} & \textbf{Effectif} & \texttt{LIMIT\_BAL} & \texttt{PAY\_0} & \texttt{PAY\_AMT1} & \textbf{Score} \\
+\midrule
+Vrais positifs & 571 & 122\,644 & 1,24 & 2\,508 & 0,53 \\
+Faux négatifs (défauts ratés) & 424 & 153\,962 & $-0{,}08$ & 5\,760 & 0,07 \\
+Faux positifs (fausses alertes) & 860 & 142\,360 & 0,20 & 3\,665 & 0,42 \\
+Vrais négatifs & 2\,640 & 189\,985 & $-0{,}37$ & 7\,149 & 0,06 \\
+\bottomrule
+\end{tabular}
+\caption{Profil moyen des clients du test selon le type de prédiction (LightGBM + TabDDPM
+défauts seuls, taux de 5\,\%, seuil 0,18).}
+\label{tab:erreurs}
+\end{table}
+
+Le tableau~\ref{tab:erreurs} montre que :
+\begin{itemize}
+    \item \textbf{les défauts ratés sont des clients sans retard de paiement.} Leur
+          \texttt{PAY\_0} moyen ($-0{,}08$) est proche de celui des bons clients, et leurs
+          remboursements sont élevés. Leur score moyen (0,07) est le même que celui des vrais
+          négatifs : rien dans leur historique n'annonce le défaut. Ces défauts « soudains »
+          sont probablement liés à des événements absents des données (perte d'emploi,
+          problème de santé). Aucune méthode de rééquilibrage ne peut les détecter ;
+    \item \textbf{les fausses alertes concernent des clients au profil intermédiaire} :
+          léger retard récent, plafond et remboursements moyens. Ce sont des clients
+          réellement plus risqués que la moyenne, qui n'ont simplement pas fait défaut ce
+          mois-là.
+\end{itemize}
+
+%=====================================================================
+\section{Déploiement}
+%=====================================================================
+
+La solution est entièrement automatisée et reproductible :
+\begin{itemize}
+    \item \textbf{Dépôt Git} contenant le code source organisé en modules
+          (\texttt{src/}), les scripts de chaque étape (\texttt{scripts/}), le code de
+          TabDDPM (\texttt{third\_party/}) et un fichier \texttt{README} décrivant
+          l'installation, l'exécution et la reproduction des résultats ;
+    \item \textbf{Pipeline complet} lancé par une seule commande (\texttt{bash run\_all.sh}),
+          d'environ 2\,h\,30 sur processeur. Les données synthétiques sont mises en cache
+          pour éviter de les régénérer ;
+    \item \textbf{Application Streamlit} (\texttt{streamlit run app/app.py}) avec deux
+          onglets :
+          \begin{itemize}
+              \item \emph{Scorer un client} : saisie du profil et de l'historique de
+                    paiement, affichage du score de risque, de la décision et de
+                    l'explication SHAP de la prédiction (graphique en cascade) ;
+              \item \emph{Résultats du projet} : tableaux comparatifs et figures de l'étude.
+          \end{itemize}
+\end{itemize}
+
+%=====================================================================
+\section{Discussion et limites}
+%=====================================================================
+
+\paragraph{Le seuil compte plus que les données.} Notre principal enseignement est que,
+pour des modèles de boosting et un seuil bien choisi, le rééquilibrage par données
+synthétiques n'apporte pas de gain. Lorsqu'une étude évalue les modèles au seuil par défaut de 0,5, le
+rééquilibrage paraît efficace parce qu'il déplace ce seuil : une partie des gains rapportés
+peut venir de là.
+
+\paragraph{Le conditionnement de TabDDPM est fragile.} La méthode de l'article fonctionne
+au taux naturel mais échoue quand la classe d'intérêt est rare, c'est-à-dire exactement dans
+le cas où l'on voudrait l'utiliser. Entraîner un générateur dédié à la classe minoritaire
+est une correction simple et efficace.
+
+\paragraph{Limites de l'étude.}
+\begin{itemize}
+    \item \textbf{Budget de calcul.} TabDDPM a été entraîné 3\,000 à 5\,000 itérations sur
+          processeur, contre 30\,000 sur GPU dans l'article, sans recherche
+          d'hyperparamètres. Un entraînement plus long améliorerait probablement la qualité
+          des données générées.
+    \item \textbf{Déséquilibre simulé.} Le sous-échantillonnage des défauts reproduit la
+          rareté, mais pas forcément la nature des défauts dans un portefeuille réellement
+          déséquilibré.
+    \item \textbf{Un seul jeu de données}, de 2005, sur une population taïwanaise.
+    \item \textbf{Taux de rééquilibrage fixe} (50\,/\,50). Un ajout plus modéré de données
+          synthétiques pourrait limiter le bruit introduit.
+\end{itemize}
+
+\paragraph{Pistes d'amélioration.} Ajouter les données synthétiques en proportion plus faible
+et choisir cette proportion sur la validation ; filtrer les lignes générées avec le score
+oracle ; comparer à d'autres générateurs (CTGAN, TVAE) ; entraîner TabDDPM plus longtemps
+sur GPU.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+Ce projet a étudié l'apport des modèles de diffusion pour traiter le déséquilibre des classes
+en scoring de crédit. Après avoir présenté les fondements théoriques des modèles de diffusion
+gaussiens et multinomiaux et de TabDDPM, nous avons construit un protocole qui fait varier
+le niveau de déséquilibre de 22\,\% à 2\,\% de défauts, sans fuite de données, et comparé
+six stratégies de rééquilibrage sur quatre modèles et trois graines aléatoires.
+
+Trois conclusions se dégagent :
+\begin{enumerate}
+    \item \textbf{TabDDPM génère des données plus réalistes que SMOTE} : distributions
+          2 à 5 fois plus proches des vraies, valeurs cohérentes, sans recopie des clients
+          d'entraînement. Utilisé comme méthode de rééquilibrage, il bat SMOTE-NC à tous
+          les niveaux de déséquilibre, à condition d'entraîner le générateur sur les seuls
+          défauts.
+    \item \textbf{Mais aucune méthode de rééquilibrage ne fait mieux que l'absence de
+          rééquilibrage} lorsque le seuil de décision est choisi sur un jeu de validation.
+          Pour ce problème, un modèle de boosting entraîné sur les données réelles reste la
+          meilleure solution (PR-AUC de 0,553, contre 0,221 pour la baseline naïve).
+    \item \textbf{L'interprétabilité révèle les effets cachés des données synthétiques} :
+          SHAP montre que le modèle entraîné avec TabDDPM s'appuie sur des variables sans
+          justification métier, signe qu'il a appris des artefacts de génération.
+\end{enumerate}
+
+Au-delà du résultat, ce travail montre l'importance d'un protocole d'évaluation rigoureux :
+choisir le seuil, mesurer la qualité des données générées et interpréter les modèles permet
+d'éviter de conclure trop vite à l'efficacité d'une méthode récente.
+
+%------------ Bibliographie ----------------
+
+\printbibliography[heading=bibintoc, title={Références}]
+
+%------------ Annexes ----------------
+
+\newpage
+\begin{appendices}
+
+\section{Résultats complets}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Modèle} & \textbf{Méthode} & \textbf{2\,\%} & \textbf{5\,\%} & \textbf{10\,\%} & \textbf{22\,\%} \\
+\midrule
+\multirow{6}{*}{Rég. logistique}
+ & Aucune & 0,497 & 0,505 & 0,507 & 0,506 \\
+ & Pondération & 0,488 & 0,499 & 0,502 & 0,503 \\
+ & Sur-éch. aléatoire & 0,488 & 0,498 & 0,501 & 0,503 \\
+ & SMOTE-NC & 0,467 & 0,496 & 0,499 & 0,505 \\
+ & TabDDPM cond. & 0,287 & 0,454 & 0,493 & 0,495 \\
+ & TabDDPM défauts & 0,451 & 0,489 & 0,486 & 0,485 \\
+\midrule
+\multirow{6}{*}{XGBoost}
+ & Aucune & 0,486 & 0,525 & 0,540 & 0,554 \\
+ & Pondération & 0,471 & 0,517 & 0,535 & 0,553 \\
+ & Sur-éch. aléatoire & 0,457 & 0,513 & 0,532 & 0,550 \\
+ & SMOTE-NC & 0,334 & 0,387 & 0,437 & 0,506 \\
+ & TabDDPM cond. & 0,284 & 0,393 & 0,486 & 0,523 \\
+ & TabDDPM défauts & 0,412 & 0,457 & 0,473 & 0,507 \\
+\bottomrule
+\end{tabular}
+\caption{PR-AUC sur le test, régression logistique et XGBoost (moyenne sur 3 graines).}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccc|cccc}
+\toprule
+& \multicolumn{4}{c|}{\textbf{ROC-AUC}} & \multicolumn{4}{c}{\textbf{F1}} \\
+\textbf{Méthode} & \textbf{2\,\%} & \textbf{5\,\%} & \textbf{10\,\%} & \textbf{22\,\%} & \textbf{2\,\%} & \textbf{5\,\%} & \textbf{10\,\%} & \textbf{22\,\%} \\
+\midrule
+Aucune & 0,715 & 0,745 & 0,759 & 0,774 & 0,471 & 0,507 & 0,524 & 0,533 \\
+Pondération & 0,708 & 0,744 & 0,759 & 0,772 & 0,467 & 0,505 & 0,519 & 0,536 \\
+Sur-éch. aléatoire & 0,698 & 0,737 & 0,757 & 0,772 & 0,456 & 0,497 & 0,517 & 0,536 \\
+SMOTE-NC & 0,643 & 0,687 & 0,717 & 0,755 & 0,405 & 0,441 & 0,468 & 0,508 \\
+TabDDPM cond. & 0,581 & 0,657 & 0,720 & 0,751 & 0,375 & 0,423 & 0,486 & 0,515 \\
+TabDDPM défauts & 0,689 & 0,713 & 0,730 & 0,755 & 0,441 & 0,476 & 0,493 & 0,509 \\
+\bottomrule
+\end{tabular}
+\caption{ROC-AUC et F1 sur le test, LightGBM (moyenne sur 3 graines).}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Méthode} & \textbf{KS} & \textbf{TVD} & \textbf{Corr.} & \textbf{Détection} & \textbf{Oracle} & \textbf{DCR} \\
+\midrule
+SMOTE-NC        & 0,120 & 0,063 & 0,040 & 0,901 & 0,358 & 0,77 \\
+TabDDPM cond.   & 0,059 & 0,012 & 0,045 & 0,829 & 0,335 & 1,03 \\
+TabDDPM défauts & 0,065 & 0,023 & 0,072 & 0,902 & 0,417 & 0,98 \\
+\bottomrule
+\end{tabular}
+\caption{Qualité des défauts synthétiques au taux de 10\,\% (graine 42).}
+\end{table}
+
+\section{Figures complémentaires}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{04_correlations.png}
+\caption{Matrice de corrélation des variables numériques et de la cible (train).}
+\label{fig:corr}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.45\linewidth]{32_confusion.png}
+\caption{Matrice de confusion sur le test (LightGBM + TabDDPM défauts seuls, taux de 5\,\%).}
+\end{figure}
+
+\section{Reproduction des résultats}
+
+\begin{verbatim}
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+# placer "default of credit card clients.xls" dans data/raw/
+bash run_all.sh            # pipeline complet (~2 h 30 sur CPU)
+streamlit run app/app.py   # application de démonstration
+\end{verbatim}
+
+\end{appendices}
+
+\end{document}
