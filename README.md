@@ -70,6 +70,12 @@ Hyperparamètres :
 ## Contenu déjà calculé
 Le dépôt contient les résultats de l'exécution complète : données synthétiques TabDDPM (`data/processed/synth/`), tableaux (`results/`), figures (`reports/figures/`) et modèle final (`models/`). La démo se lance donc directement avec `streamlit run app/app.py`, sans relancer les 2 h 30 de calcul.
 
+## Déploiement (Streamlit Community Cloud)
+1. Se connecter sur https://share.streamlit.io avec le compte GitHub propriétaire du dépôt.
+2. **Create app** → dépôt `projet-ML`, branche `main`, fichier principal `app/app.py`.
+3. Dans **Advanced settings**, choisir Python **3.13**.
+4. **Deploy**. Les dépendances sont lues dans `app/requirements.txt` (version allégée, sans PyTorch).
+
 ## Rapport
 Le rapport LaTeX (classe ECC) et son PDF sont dans `rapport/`.
 
