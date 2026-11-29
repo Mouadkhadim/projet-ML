@@ -790,13 +790,18 @@ La solution est entièrement automatisée et reproductible :
     \item \textbf{Pipeline complet} lancé par une seule commande (\texttt{bash run\_all.sh}),
           d'environ 2\,h\,30 sur processeur. Les données synthétiques sont mises en cache
           pour éviter de les régénérer ;
-    \item \textbf{Application Streamlit} (\texttt{streamlit run app/app.py}) avec deux
-          onglets :
+    \item \textbf{Application Streamlit}, déployée en ligne sur Streamlit Community Cloud :
+          \url{https://projet-ml-rwupk6qkmewjnyomkhabuw.streamlit.app}.
+          Elle se lance aussi en local avec \texttt{streamlit run app/app.py}. Elle comporte
+          deux onglets :
           \begin{itemize}
-              \item \emph{Scorer un client} : saisie du profil et de l'historique de
-                    paiement, affichage du score de risque, de la décision et de
-                    l'explication SHAP de la prédiction (graphique en cascade) ;
-              \item \emph{Résultats du projet} : tableaux comparatifs et figures de l'étude.
+              \item \emph{Simulation client} : saisie du profil et de l'historique de
+                    paiement, affichage du score de risque, de sa position par rapport au
+                    seuil d'alerte et des cinq variables qui influencent le plus ce score
+                    (valeurs SHAP) ;
+              \item \emph{Comparaison des modèles} : classement des méthodes selon la PR-AUC,
+                    pour chaque modèle et chaque niveau de déséquilibre, qualité des données
+                    synthétiques et figures de l'étude.
           \end{itemize}
 \end{itemize}
 
