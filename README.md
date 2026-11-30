@@ -8,7 +8,7 @@ Source : https://archive.ics.uci.edu/dataset/350/default+of+credit+card+clients 
 
 Le fichier `data/raw/default of credit card clients.xls` est inclus dans le dépôt (licence CC BY 4.0, source citée ci-dessus).
 
-Traitements : codes non documentés de `EDUCATION` (0, 5, 6) et `MARRIAGE` (0) regroupés en « autres », suppression des doublons et de l'identifiant.
+Traitements : codes non documentés de `EDUCATION` (0, 5, 6) et `MARRIAGE` (0) regroupés  en « autres », suppression des doublons et de l'identifiant.
 
 ## Installation
 ```bash
